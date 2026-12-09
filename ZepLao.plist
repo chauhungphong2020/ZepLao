@@ -1,0 +1,8 @@
+{
+  Filter = {
+    Bundles = (
+      "com.vng.zalo",
+      "com.zing.zalo"
+    );
+  };
+}
