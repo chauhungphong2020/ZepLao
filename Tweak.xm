@@ -1,5 +1,4 @@
 // Zep Lao - Mod by Chau Phong, goc ZolaRK by FadedRK
-// https://github.com/FadedRK/ZolaRK
 #import <UIKit/UIKit.h>
 #import <CoreLocation/CoreLocation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -29,16 +28,39 @@ static void ZP_SavePrefs() {
     [d writeToFile:ZP_PLIST atomically:YES];
 }
 
+// Window trong suot full man hinh, chi nut ZL bat cam ung
+@interface ZPOverlayWindow : UIWindow
+@property (nonatomic, weak) UIButton *fabButton;
+@end
+@implementation ZPOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.01) return nil;
+    if (self.fabButton && !self.fabButton.hidden) {
+        CGPoint p = [self.fabButton convertPoint:point fromView:self];
+        if ([self.fabButton pointInside:p withEvent:event]) {
+            return [super hitTest:point withEvent:event];
+        }
+    }
+    return nil;
+}
+@end
+
 @interface ZPManager : NSObject
 + (instancetype)shared;
 - (void)setupFab;
 - (void)showMenu;
 - (void)showBanner:(NSString *)msg;
+- (void)showLatLonInput;
+- (void)askAndRecord;
+- (void)startRecord;
+- (void)stopRecord;
 @end
 
 @implementation ZPManager {
     UIButton *_fab;
-    UIWindow *_fabWindow;
+    ZPOverlayWindow *_fabWindow;
+    CGPoint _panStartCenter;
+    BOOL _panMoved;
 }
 
 + (instancetype)shared {
@@ -82,16 +104,15 @@ static void ZP_SavePrefs() {
     while (vc.presentedViewController) vc = vc.presentedViewController;
     while ([vc isKindOfClass:[UINavigationController class]]) vc = [(UINavigationController*)vc topViewController];
     while ([vc isKindOfClass:[UITabBarController class]]) vc = [(UITabBarController*)vc selectedViewController];
-    if (!vc && _fabWindow) vc = _fabWindow.rootViewController;
     return vc;
 }
 
 - (void)showBanner:(NSString *)msg {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *win = [self mainWindow];
-        if (!win) win = _fabWindow;
+        UIWindow *win = _fabWindow ? (UIWindow*)_fabWindow : [self mainWindow];
         if (!win) return;
         CGFloat w = win.frame.size.width - 40;
+        if (w <= 0) w = [UIScreen mainScreen].bounds.size.width - 40;
         UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
         blur.frame = CGRectMake(20, 60, w, 72);
         blur.layer.cornerRadius = 20;
@@ -128,122 +149,146 @@ static void ZP_SavePrefs() {
 - (void)setupFab {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (_fabWindow && _fab) { _fabWindow.hidden = NO; return; }
-        CGRect screen = [UIScreen mainScreen].bounds;
-        CGRect btnFrame = CGRectMake(screen.size.width - 72, screen.size.height/2, 58, 58);
+        UIScreen *scr = [UIScreen mainScreen];
+        CGRect full = scr.bounds;
         UIWindowScene *scene = [self activeScene];
         if (@available(iOS 13.0, *)) {
-            if (scene) _fabWindow = [[UIWindow alloc] initWithWindowScene:scene];
-            else _fabWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            if (scene) _fabWindow = [[ZPOverlayWindow alloc] initWithWindowScene:scene];
+            else _fabWindow = [[ZPOverlayWindow alloc] initWithFrame:full];
         } else {
-            _fabWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            _fabWindow = [[ZPOverlayWindow alloc] initWithFrame:full];
         }
-        _fabWindow.frame = btnFrame;
-        _fabWindow.windowLevel = UIWindowLevelAlert + 100;
+        _fabWindow.frame = full;
+        _fabWindow.windowLevel = UIWindowLevelAlert + 1000;
         _fabWindow.backgroundColor = [UIColor clearColor];
         _fabWindow.hidden = NO;
         _fabWindow.userInteractionEnabled = YES;
         UIViewController *root = [[UIViewController alloc] init];
         root.view.backgroundColor = [UIColor clearColor];
+        root.view.userInteractionEnabled = NO;
         _fabWindow.rootViewController = root;
 
         _fab = [UIButton buttonWithType:UIButtonTypeCustom];
-        _fab.frame = CGRectMake(0, 0, 58, 58);
-        _fab.layer.cornerRadius = 29;
+        _fab.frame = CGRectMake(full.size.width - 74, full.size.height/2, 60, 60);
+        _fab.layer.cornerRadius = 30;
         _fab.clipsToBounds = YES;
         _fab.backgroundColor = [UIColor blackColor];
-        _fab.layer.borderWidth = 2;
+        _fab.layer.borderWidth = 2.5;
         _fab.layer.borderColor = [UIColor colorWithRed:0.7 green:0.2 blue:1.0 alpha:1.0].CGColor;
         [_fab setTitle:@"ZL" forState:UIControlStateNormal];
         [_fab setTitleColor:[UIColor cyanColor] forState:UIControlStateNormal];
-        _fab.titleLabel.font = [UIFont boldSystemFontOfSize:18];
-        [_fab addTarget:self action:@selector(showMenu) forControlEvents:UIControlEventTouchUpInside];
+        _fab.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+        _fab.userInteractionEnabled = YES;
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panFab:)];
-        pan.cancelsTouchesInView = NO;
         [_fab addGestureRecognizer:pan];
         [root.view addSubview:_fab];
+        root.view.userInteractionEnabled = YES;
+        _fabWindow.fabButton = _fab;
 
         CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-        pulse.fromValue = @1.0; pulse.toValue = @1.12;
+        pulse.fromValue = @1.0; pulse.toValue = @1.1;
         pulse.duration = 0.8; pulse.autoreverses = YES; pulse.repeatCount = HUGE_VALF;
         [_fab.layer addAnimation:pulse forKey:@"pulse"];
     });
 }
 
 - (void)panFab:(UIPanGestureRecognizer *)pan {
-    static CGPoint startCenter;
-    static CGPoint startTouch;
-    if (!_fabWindow) return;
+    if (!_fab || !_fab.superview) return;
+    UIView *sup = _fab.superview;
     if (pan.state == UIGestureRecognizerStateBegan) {
-        startCenter = _fabWindow.center;
-        startTouch = [pan locationInView:nil];
+        _panStartCenter = _fab.center;
+        _panMoved = NO;
     } else if (pan.state == UIGestureRecognizerStateChanged) {
-        CGPoint cur = [pan locationInView:nil];
-        _fabWindow.center = CGPointMake(startCenter.x + (cur.x - startTouch.x), startCenter.y + (cur.y - startTouch.y));
+        CGPoint t = [pan translationInView:sup];
+        if (fabs(t.x) > 8 || fabs(t.y) > 8) _panMoved = YES;
+        if (_panMoved) {
+            CGPoint nc = CGPointMake(_panStartCenter.x + t.x, _panStartCenter.y + t.y);
+            CGFloat half = 30;
+            CGSize sz = sup.bounds.size;
+            nc.x = MAX(half, MIN(sz.width-half, nc.x));
+            nc.y = MAX(half+50, MIN(sz.height-half-50, nc.y));
+            _fab.center = nc;
+        }
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        if (!_panMoved) {
+            [self showMenu];
+        }
     }
+}
+
+- (UIViewController *)presentVC {
+    if (_fabWindow && _fabWindow.rootViewController) return _fabWindow.rootViewController;
+    return [self topVC];
 }
 
 - (void)showMenu {
-    UIViewController *vc = [self topVC];
-    if (!vc) return;
-    NSString *gpsState = ZP_FakeEnabled ? @"TAT Fake GPS (dang BAT)" : @"BAT Fake GPS (dang TAT)";
-    NSString *recState = ZP_recorder ? @"Dung ghi am" : @"Bat dau ghi am";
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"ZEP LAO"
-        message:[NSString stringWithFormat:@"by Chau Phong (mod ZolaRK)\nFake: %@ | %.4f, %.4f", ZP_FakeEnabled?@"BAT":@"TAT", ZP_Lat, ZP_Lon]
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    [alert addAction:[UIAlertAction actionWithTitle:gpsState style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        ZP_FakeEnabled = !ZP_FakeEnabled;
-        ZP_SavePrefs();
-        [[ZPManager shared] showBanner:ZP_FakeEnabled?@"Da BAT Fake GPS - restart Zalo":@"Da TAT Fake GPS"];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Nhap toa do Fake..." style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        [[ZPManager shared] showLatLonInput];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:recState style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-        if (ZP_recorder) [[ZPManager shared] stopRecord];
-        else [[ZPManager shared] askAndRecord];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"An nut 10s" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        self->_fabWindow.hidden = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ self->_fabWindow.hidden = NO; });
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
-    if (alert.popoverPresentationController) {
-        alert.popoverPresentationController.sourceView = vc.view;
-        alert.popoverPresentationController.sourceRect = CGRectMake(vc.view.bounds.size.width/2, vc.view.bounds.size.height/2, 1, 1);
-    }
-    [vc presentViewController:alert animated:YES completion:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = [self presentVC];
+        if (!vc) return;
+        NSString *gpsState = ZP_FakeEnabled ? @"TAT Fake GPS (dang BAT)" : @"BAT Fake GPS (dang TAT)";
+        NSString *recState = ZP_recorder ? @"Dung ghi am" : @"Bat dau ghi am";
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"ZEP LAO"
+            message:[NSString stringWithFormat:@"by Chau Phong (mod ZolaRK)\nFake: %@ | %.4f, %.4f", ZP_FakeEnabled?@"BAT":@"TAT", ZP_Lat, ZP_Lon]
+            preferredStyle:UIAlertControllerStyleActionSheet];
+        [alert addAction:[UIAlertAction actionWithTitle:gpsState style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
+            ZP_FakeEnabled = !ZP_FakeEnabled;
+            ZP_SavePrefs();
+            [[ZPManager shared] showBanner:ZP_FakeEnabled?@"Da BAT Fake GPS - restart Zalo":@"Da TAT Fake GPS"];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Nhap toa do Fake..." style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
+            [[ZPManager shared] showLatLonInput];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:recState style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull a) {
+            if (ZP_recorder) [[ZPManager shared] stopRecord];
+            else [[ZPManager shared] askAndRecord];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"An nut 10s" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
+            self->_fabWindow.hidden = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ self->_fabWindow.hidden = NO; });
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
+        if (alert.popoverPresentationController) {
+            alert.popoverPresentationController.sourceView = vc.view;
+            alert.popoverPresentationController.sourceRect = CGRectMake(vc.view.bounds.size.width/2, vc.view.bounds.size.height/2, 1, 1);
+        }
+        [vc presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)showLatLonInput {
-    UIViewController *vc = [self topVC];
-    if (!vc) return;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Fake GPS" message:@"Nhap vi do / kinh do VD 21.0278, 105.8342" preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *t){ t.placeholder = @"Vi do (Lat)"; t.keyboardType = UIKeyboardTypeDecimalPad; t.text = [NSString stringWithFormat:@"%f", ZP_Lat]; }];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *t){ t.placeholder = @"Kinh do (Lon)"; t.keyboardType = UIKeyboardTypeDecimalPad; t.text = [NSString stringWithFormat:@"%f", ZP_Lon]; }];
-    [a addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Luu & Bat" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        double lat = [a.textFields[0].text doubleValue];
-        double lon = [a.textFields[1].text doubleValue];
-        if (lat != 0 && lon != 0) { ZP_Lat = lat; ZP_Lon = lon; }
-        ZP_FakeEnabled = YES;
-        ZP_SavePrefs();
-        [[ZPManager shared] showBanner:@"Da luu vi tri gia"];
-    }]];
-    [vc presentViewController:a animated:YES completion:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = [self presentVC];
+        if (!vc) return;
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Fake GPS" message:@"Nhap vi do / kinh do VD 21.0278, 105.8342" preferredStyle:UIAlertControllerStyleAlert];
+        [a addTextFieldWithConfigurationHandler:^(UITextField *t){ t.placeholder = @"Vi do (Lat)"; t.keyboardType = UIKeyboardTypeDecimalPad; t.text = [NSString stringWithFormat:@"%f", ZP_Lat]; }];
+        [a addTextFieldWithConfigurationHandler:^(UITextField *t){ t.placeholder = @"Kinh do (Lon)"; t.keyboardType = UIKeyboardTypeDecimalPad; t.text = [NSString stringWithFormat:@"%f", ZP_Lon]; }];
+        [a addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
+        [a addAction:[UIAlertAction actionWithTitle:@"Luu & Bat" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull act) {
+            double lat = [a.textFields[0].text doubleValue];
+            double lon = [a.textFields[1].text doubleValue];
+            if (lat != 0 && lon != 0) { ZP_Lat = lat; ZP_Lon = lon; }
+            ZP_FakeEnabled = YES;
+            ZP_SavePrefs();
+            [[ZPManager shared] showBanner:@"Da luu vi tri gia"];
+        }]];
+        [vc presentViewController:a animated:YES completion:nil];
+    });
 }
 
 - (void)askAndRecord {
-    UIViewController *vc = [self topVC];
-    if (!vc) return;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Zep Lao - Ghi am?"
-        message:@"Ban MUON ghi am? Ban PHAI bao cho nguoi kia va duoc dong y moi duoc ghi."
-        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Da duoc dong y, Ghi" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-        [[ZPManager shared] startRecord];
-    }]];
-    [vc presentViewController:a animated:YES completion:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = [self presentVC];
+        if (!vc) return;
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Zep Lao - Ghi am?"
+            message:@"Ban MUON ghi am? Ban PHAI bao cho nguoi kia va duoc dong y moi duoc ghi."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
+        [a addAction:[UIAlertAction actionWithTitle:@"Da duoc dong y, Ghi" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull act) {
+            [[ZPManager shared] startRecord];
+        }]];
+        [vc presentViewController:a animated:YES completion:nil];
+    });
 }
 
 - (void)startRecord {
