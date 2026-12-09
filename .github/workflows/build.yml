@@ -1,0 +1,29 @@
+name: Build ZepLao
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      THEOS: /tmp/theos
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Theos
+        run: |
+          brew install ldid xz zstd || true
+          git clone --recursive https://github.com/theos/theos.git $THEOS
+          mkdir -p $THEOS/sdks
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          ln -s "$SDK_PATH" "$THEOS/sdks/iPhoneOS.sdk" || true
+          ls $THEOS/sdks
+      - name: Build
+        run: |
+          export PATH=$THEOS/bin:$PATH
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless -j4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZepLao-Package
+          path: |
+            packages/*.deb
+            .theos/obj/**/*.dylib
