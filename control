@@ -4,6 +4,6 @@ Version: 1.0.0
 Architecture: iphoneos-arm64
 Description: Zep Lao - giao dien doc la + Fake GPS + ghi am co xin phep. Mod by Chau Phong tu ZolaRK by FadedRK.
 Maintainer: Châu Phong
-Author: Châu Phong (mod, goc FadedRK)
+Author: Châu Phong
 Section: Tweaks
 Depends: mobilesubstrate
