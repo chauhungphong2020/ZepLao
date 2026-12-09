@@ -1,0 +1,9 @@
+Package: com.chauphong.zeplao
+Name: Zép Lào
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Zep Lao - giao dien doc la + Fake GPS + ghi am co xin phep. Mod by Chau Phong tu ZolaRK by FadedRK.
+Maintainer: Châu Phong
+Author: Châu Phong (mod, goc FadedRK)
+Section: Tweaks
+Depends: mobilesubstrate
